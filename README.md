@@ -1,4 +1,65 @@
-# BlinkMimic 2
+# BlinkMimic 2 — Casbot Mini Edition
+
+> Built on top of [BlinkMimic 2](https://github.com/jyl681/blinkmimic2) with **Casbot Mini (21 DoF)** support, **1/2-step motor command delay**, **startup PD & rotor-armature domain randomization**, single-clip training, and **ONNX + YAML export** for `casbot_roboparty_deploy` — without modifying any upstream parameter in `casbot_mini/`.
+
+## Casbot Mini Cartwheel (`cartwheel_R_103__A305`)
+
+Trained in **8.6 minutes (2000 iterations)** on a single GPU with `--action_delay 2` (40 ms motor delay), `--pd_dr 0.8,1.2`, and `--armature_dr 0.8,1.2`, then verified in a **500 Hz C++-exact Sim2Sim** matching `casbot_roboparty_deploy` (0.5 s `STAND → Policy` ramp, Scheme B parallel-ankle `22 N·m` motor clipping, DC torque-speed curve, forearm friction, and active last-frame standing hold).
+
+![Casbot Mini Cartwheel 500 Hz Sim2Sim](docs/media/casbot_mini_cartwheel.gif)
+
+![Casbot Mini Cartwheel Keyframes](docs/media/casbot_mini_cartwheel_keyframes.png)
+
+### Key Metrics & 500 Hz Sim2Sim Stress Test
+
+| Metric / Stress Scenario (500 Hz Sim2Sim + Last-Frame Hold) | `delay1` (20 ms) | **`delay2 + PD/Armature DR` (40 ms)** |
+|---|---|---|
+| Standard Eval (`norm_return` / failure) | `0.9284` (`0/1` failed) | **`0.9251` (`0/1` failed)** |
+| Training Exam (last 100 iters) | `0` failures | **`0 / 3,278` failures** |
+| `0 ms` – `30 ms` Motor Delay | PASS (`z_err 0.056–0.061 m`) | **PASS (`z_err 0.046–0.076 m`, head `14–17 cm`)** |
+| `40 ms` / `50 ms` Motor Delay | PASS (`z_err 0.100–0.125 m`, head `9–11 cm`) | **PASS (`z_err 0.050–0.053 m`, head `15–17 cm`)** |
+| `20 ms` + `PD 0.8× / 1.2×` | PASS (`z_err 0.033–0.074 m`) | **PASS (`z_err 0.053–0.068 m`)** |
+| `20 ms` + `Armature 0.7× / 1.3×` | PASS (`z_err 0.055–0.056 m`) | **PASS (`z_err 0.045–0.046 m`, head `17–18 cm`)** |
+| `20 ms` + `Mass +10%` + `μ = 0.35` / `IMU +3°` | PASS (`z_err 0.048–0.065 m`) | **PASS (`z_err 0.047–0.048 m`, head `17 cm`)** |
+| `40 ms` + `PD 0.8×` + `Armature 1.2×` + `μ = 0.4` | FAIL (`@133`) | **PASS (`z_err 0.054 m`, head `15 cm`)** |
+| `40 ms` + `PD 1.2×` + `Armature 0.8×` + `IMU -2°` | FAIL (`@201`) | **PASS (`z_err 0.043 m`, head `16 cm`)** |
+| Post-Landing Active Hold (+10 s) | `z = 0.651 m`, `R22 = 0.9997` | **`z = 0.651 m`, `R22 = 0.9997`, `v = 0.0002 m/s`** |
+
+### Quick Start (Casbot Mini Single-Clip Training & ONNX Export)
+
+```bash
+# 1. Train 2000 iterations with 2-step (40 ms) delay + PD [0.8, 1.2] + Armature [0.8, 1.2] DR
+uv run python -u -m blinkmimic2.train \
+  --robot casbot_mini \
+  --motion_dir /path/to/cartwheel_R_103__A305.npz \
+  --motion_store full \
+  --action_delay 2 \
+  --pd_dr 0.8,1.2 \
+  --armature_dr 0.8,1.2 \
+  --iterations 2000 --ckpt_every 200 --log_every 100 \
+  --buffer_steps 500 --exam_every 100 --exam_pre_every 200 \
+  --phase "0:exam_frac=0,front_share=0,fail_penalty=0,reset_aprev_ref=0,lr_decay_iters=250000,lr_end=0.03,wstream_frac=0;500:exam_frac=0.5,front_share=1,fail_penalty=3,reset_aprev_ref=1,lr_decay_iters=1800,lr_end=0.3;1000:exam_frac=0.5,lr_decay_iters=1900,wstream_frac=0.25,critic_epochs=1;1500:exam_frac=0.9" \
+  --log_dir logs/casbot_mini_cartwheel_a305_delay2_dr
+
+# 2. Average checkpoints (1200..2000) & evaluate
+uv run python tools/avg_ckpt.py \
+  --run_dir logs/casbot_mini_cartwheel_a305_delay2_dr \
+  --ckpts 1200,1400,1600,1800,2000 \
+  --out_dir logs/casbot_mini_cartwheel_a305_delay2_dr/policy
+
+uv run python tools/evaluate.py \
+  --run_dir logs/casbot_mini_cartwheel_a305_delay2_dr/policy \
+  --tag eval --ckpts 2000
+
+# 3. Export float32 ONNX (ir=8, opset=18) + deployment YAML for casbot_roboparty_deploy
+uv run python tools/export_deploy.py \
+  --ckpt logs/casbot_mini_cartwheel_a305_delay2_dr/policy/ckpt_002000.pt \
+  --out_dir logs/casbot_mini_cartwheel_a305_delay2_dr/deploy
+```
+
+---
+
+## Upstream BlinkMimic 2
 
 **One humanoid motion-tracking policy for all 129,491 clips of BONES-SEED, trained in about 15 minutes on one RTX 4090.**
 
