@@ -105,10 +105,13 @@ class TrackingSim:
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
-                 reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False):  # fmt: skip
+                 reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
+                 action_delay: int = 0):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
+        assert action_delay in (0, 1, 2), f"action_delay must be 0, 1, or 2 control steps, got {action_delay}"
+        self.action_delay = action_delay
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
@@ -151,6 +154,7 @@ class TrackingSim:
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.a_prev = torch.zeros(self.N, self.J, device=dev)
+        self.a_prev2 = torch.zeros(self.N, self.J, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
@@ -352,6 +356,7 @@ class TrackingSim:
             if self.aprev_gate is not None:
                 first = first | ~self.aprev_gate
             self.a_prev[env_ids] = torch.where(first.unsqueeze(-1), 0.0, (q - self.default_q) / self.alpha)
+        self.a_prev2[env_ids] = self.a_prev[env_ids]
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
@@ -447,6 +452,7 @@ class TrackingSim:
             if self.aprev_gate is not None:
                 mid = mid & self.aprev_gate
             self.a_prev.copy_(torch.where(mid.unsqueeze(-1), (q - self.default_q) / self.alpha, self.a_prev))
+        self.a_prev2.copy_(torch.where(d1, self.a_prev, self.a_prev2))
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
@@ -551,8 +557,10 @@ class TrackingSim:
         f = self.f.clone()
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
+        a_prev2 = self.a_prev2.clone()
         ep_step = self.ep_step.clone()
-        target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        a_exec = a if self.action_delay == 0 else (a_prev if self.action_delay == 1 else a_prev2)
+        target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a_exec
         self.robot.set_joint_position_target(target)
         for _ in range(DECIMATION):
             self.scene.write_data_to_sim()
@@ -573,6 +581,8 @@ class TrackingSim:
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
         }  # fmt: skip
+        if self.action_delay >= 2:
+            out["a_prev2"] = a_prev2
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
@@ -582,6 +592,7 @@ class TrackingSim:
         self.ep_ret += r
         self.f = f1
         self.ep_step = ep_step + 1
+        self.a_prev2 = a_prev
         self.a_prev = a.clone()
         return out
 

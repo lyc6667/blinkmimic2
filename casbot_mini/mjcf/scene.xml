@@ -1,0 +1,43 @@
+<!-- Studio MuJoCo preview scene for Casbot Mini (21 DoF) -->
+<mujoco model="casbot_mini_scene">
+  <include file="casbot_mini_21dof.xml"/>
+
+  <statistic center="0 0 0.58" extent="1.35"/>
+
+  <visual>
+    <headlight diffuse="0.25 0.27 0.30" ambient="0.14 0.16 0.19" specular="0.08 0.08 0.08"/>
+    <rgba haze="0.15 0.18 0.23 1"/>
+    <global azimuth="138" elevation="-14" offwidth="1920" offheight="1080"/>
+    <quality shadowsize="4096" offsamples="8"/>
+    <map fogstart="3.5" fogend="12.0" znear="0.02" zfar="30.0"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient"
+             rgb1="0.08 0.10 0.14" rgb2="0.16 0.19 0.24"
+             width="512" height="3072"/>
+    <texture name="studio_grid" type="2d" builtin="checker"
+             rgb1="0.16 0.19 0.23" rgb2="0.19 0.22 0.27"
+             mark="edge" markrgb="0.34 0.39 0.46"
+             width="512" height="512"/>
+    <material name="studio_floor" texture="studio_grid"
+              texuniform="true" texrepeat="2 2"
+              reflectance="0.16" shininess="0.3" specular="0.2"/>
+  </asset>
+
+  <worldbody>
+    <!-- Balanced 3-point studio lighting (preserves panel detail on white shells) -->
+    <light name="key_light" pos="2.2 -1.8 3.2" dir="-0.55 0.45 -0.85"
+           directional="true" castshadow="true"
+           diffuse="0.68 0.67 0.65" specular="0.22 0.22 0.22"/>
+    <light name="fill_light" pos="-2.4 2.0 2.0" dir="0.6 -0.5 -0.5"
+           directional="true" castshadow="false"
+           diffuse="0.22 0.26 0.32" specular="0.06 0.08 0.10"/>
+    <light name="rim_light" pos="-1.5 -2.2 2.2" dir="0.45 0.65 -0.55"
+           directional="true" castshadow="false"
+           diffuse="0.20 0.24 0.30" specular="0.15 0.17 0.20"/>
+
+    <geom name="floor" type="plane" size="0 0 0.05"
+          material="studio_floor" contype="1" conaffinity="1"/>
+  </worldbody>
+</mujoco>

@@ -29,7 +29,7 @@ FPS_SIM = 50
 def scene_xml(robot, ghost_alpha: float) -> str:
     xml = open(robot.mjcf_path).read()
     mjcf_dir = os.path.dirname(os.path.abspath(robot.mjcf_path))
-    xml = re.sub(r'meshdir="([^"]*)"', lambda m: 'meshdir="' + os.path.join(mjcf_dir, m.group(1)) + '/"', xml)
+    xml = re.sub(r'meshdir="([^"]*)"', lambda m: 'meshdir="' + os.path.normpath(os.path.join(mjcf_dir, m.group(1))) + '/"', xml)
     body = xml[xml.index(f'<body name="{robot.tracked_bodies[0]}"') : xml.index("</worldbody>")]
     ghost = re.sub(r' name="([^"]+)"', r' name="ref_\1"', body)
     ghost = re.sub(r' (contype|conaffinity|group)="[^"]*"', "", ghost)
@@ -76,13 +76,14 @@ def main():
     ap.add_argument("--az_rel", type=float, default=140.0)
     ap.add_argument("--lookat_z", type=float, default=0.7)
     ap.add_argument("--ghost_alpha", type=float, default=0.3)
-    ap.add_argument("--robot", default="mjlab_g1")
+    ap.add_argument("--robot", default=None, help="default: from traj npz (fallback mjlab_g1)")
     ap.add_argument("--colors", type=int, default=96, help="GIF palette size")
     a = ap.parse_args()
 
     d = dict(np.load(a.traj))
     names = [str(n) for n in d["names"]]
-    robot = get_robot(a.robot)
+    robot_name = a.robot or (str(d["robot"]) if "robot" in d else "mjlab_g1")
+    robot = get_robot(robot_name)
     nq = 7 + robot.num_joints
     model = mujoco.MjModel.from_xml_string(scene_xml(robot, a.ghost_alpha))
     for g in range(model.ngeom):  # reference meshes translucent blue without material, reference collision primitives hidden

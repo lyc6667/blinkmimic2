@@ -49,7 +49,9 @@ class DomainRandCfg:
     """(actuator ids, kp scale range, kd scale range), per joint and episode."""
     armature_range: tuple[float, float] | None = None
     damping_range: tuple[float, float] | None = None
-    """Per-joint scale of the rotor armature / passive joint damping, per episode."""
+    """Per-joint scale of the rotor armature / passive joint damping, per episode (or once per env if startup_dr)."""
+    startup_dr: bool = False
+    """If True, sample pd_gain_scale and armature_range once per env at startup (CUDA-graph / reset_masked compatible)."""
     push_interval_s: tuple[float, float] | None = None
     push_velocity: tuple[float, ...] = (0.0,) * 6
     """Root velocity kick (x, y, z, roll, pitch, yaw half-ranges) every push_interval_s."""
@@ -164,12 +166,13 @@ class DomainRandomizer:
             alpha = (math.log(c.link_mass_range[0]) / 2, math.log(c.link_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha)))
             self.link_body_ids = ent.indexing.body_ids[[ent.body_names.index(b) for b in layout.link_bodies]]
-        for act_ids, kp, kd in c.pd_gain_scale:
-            cfg = SceneEntityCfg("robot", actuator_ids=list(act_ids))
-            self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp, kd_range=kd, operation="scale")))
-        if c.armature_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
-            self._terms.append((dr.joint_armature, cfg, dict(ranges=c.armature_range, operation="scale", shared_random=False)))
+        if not c.startup_dr:
+            for act_ids, kp, kd in c.pd_gain_scale:
+                cfg = SceneEntityCfg("robot", actuator_ids=list(act_ids) if act_ids else slice(None))
+                self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp, kd_range=kd, operation="scale")))
+            if c.armature_range is not None:
+                cfg = SceneEntityCfg("robot", joint_names=(".*",))
+                self._terms.append((dr.joint_armature, cfg, dict(ranges=c.armature_range, operation="scale", shared_random=False)))
         if c.damping_range is not None:
             cfg = SceneEntityCfg("robot", joint_names=(".*",))
             self._terms.append((dr.joint_damping, cfg, dict(ranges=c.damping_range, operation="scale", shared_random=False)))
@@ -178,6 +181,8 @@ class DomainRandomizer:
             fields.add("body_ipos")
         if c.solref_geoms is not None:
             fields.add("geom_solref")
+        if c.startup_dr and not eval_mode and c.armature_range is not None:
+            fields.update(dr.joint_armature.model_fields)
         for func, cfg, _ in self._terms:
             cfg.resolve(env.scene)
             fields.update(func.model_fields)
@@ -201,6 +206,27 @@ class DomainRandomizer:
         for name in ("link_mass", "kp", "kd", "armature", "damping"):
             if name in self.layout.slices:
                 xi[:, self.layout.slices[name]] = 1.0
+        if c.startup_dr and not self.eval_mode:
+            if c.pd_gain_scale:
+                kp = torch.ones(N, self.J, device=dev)
+                kd = torch.ones(N, self.J, device=dev)
+                for act_ids, kp_rng, kd_rng in c.pd_gain_scale:
+                    acts = self.env.robot.actuators if not act_ids else [self.env.robot.actuators[i] for i in act_ids]
+                    for act in acts:
+                        kp_s = torch.empty_like(act.stiffness).uniform_(*kp_rng)
+                        kd_s = torch.empty_like(act.damping).uniform_(*kd_rng)
+                        act.stiffness.copy_(act.default_stiffness * kp_s)
+                        act.damping.copy_(act.default_damping * kd_s)
+                        kp[:, act.target_ids] = kp_s
+                        kd[:, act.target_ids] = kd_s
+                xi[:, self.layout.slices["kp"]] = kp
+                xi[:, self.layout.slices["kd"]] = kd
+            if c.armature_range is not None:
+                arm_s = torch.empty(N, self.J, device=dev).uniform_(*c.armature_range)
+                default_arm = sim.get_default_field("dof_armature")[self.dof_ids]
+                sim.model.dof_armature[:, self.dof_ids] = default_arm.unsqueeze(0) * arm_s
+                sim.recompute_constants(RecomputeLevel.set_const)
+                xi[:, self.layout.slices["armature"]] = arm_s
         if "solref" in self.layout.slices:
             xi[:, self.layout.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
         if "qd_tau_scale" in self.layout.slices:
@@ -240,13 +266,20 @@ class DomainRandomizer:
             b = self.link_body_ids
             xi[env_ids, L.slices["link_mass"]] = sim.model.body_mass[env_ids[:, None], b] / sim.get_default_field("body_mass")[b]
         if c.pd_gain_scale:
-            kp = torch.ones(n, self.J, device=dev)
-            kd = torch.ones(n, self.J, device=dev)
-            for act in env.robot.actuators:
-                kp[:, act.target_ids] = act.stiffness[env_ids] / act.default_stiffness[env_ids]
-                kd[:, act.target_ids] = act.damping[env_ids] / act.default_damping[env_ids]
-            xi[env_ids, L.slices["kp"]], xi[env_ids, L.slices["kd"]] = kp, kd
-        if c.armature_range is not None:
+            if c.startup_dr:
+                kp = xi[env_ids, L.slices["kp"]]
+                kd = xi[env_ids, L.slices["kd"]]
+                for act in env.robot.actuators:
+                    act.stiffness[env_ids] = act.default_stiffness[env_ids] * kp[:, act.target_ids]
+                    act.damping[env_ids] = act.default_damping[env_ids] * kd[:, act.target_ids]
+            else:
+                kp = torch.ones(n, self.J, device=dev)
+                kd = torch.ones(n, self.J, device=dev)
+                for act in env.robot.actuators:
+                    kp[:, act.target_ids] = act.stiffness[env_ids] / act.default_stiffness[env_ids]
+                    kd[:, act.target_ids] = act.damping[env_ids] / act.default_damping[env_ids]
+                xi[env_ids, L.slices["kp"]], xi[env_ids, L.slices["kd"]] = kp, kd
+        if c.armature_range is not None and not c.startup_dr:
             xi[env_ids, L.slices["armature"]] = sim.model.dof_armature[env_ids[:, None], self.dof_ids] / sim.get_default_field("dof_armature")[self.dof_ids]
         if c.damping_range is not None:
             default = sim.get_default_field("dof_damping")[self.dof_ids]

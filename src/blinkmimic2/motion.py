@@ -155,8 +155,20 @@ class MotionLib:
         return self.body_p[f], self.body_R[f], self.body_v[f], self.body_w[f]
 
     @staticmethod
+    def _glob_files(path: str, pattern: str) -> list[str]:
+        if os.path.isfile(path):
+            return [path]
+        files: list[str] = []
+        for pat in pattern.split(","):
+            files.extend(glob.glob(os.path.join(path, pat.strip())))
+        files = sorted(set(files))
+        if not files:
+            raise FileNotFoundError(f"No motion files matching {pattern!r} in {path!r}")
+        return files
+
+    @staticmethod
     def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
-        files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        files = MotionLib._glob_files(path, robot.motion_glob)
         return MotionLib(files, kin, device, robot.load_motion)
 
     @staticmethod
@@ -170,7 +182,7 @@ class MotionLib:
             CompactMotionLib.STORE_DTYPE = {"fp32": torch.float32, "fp16": torch.float16}[store]
         if bones_list:
             return cls.from_bones(bones_lib or BONES_LIB, bones_list, kin, device)
-        files = sorted(glob.glob(os.path.join(motion_dir or robot.motion_dir, robot.motion_glob)))
+        files = MotionLib._glob_files(motion_dir or robot.motion_dir, robot.motion_glob)
         return cls(files, kin, device, robot.load_motion)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:

@@ -19,7 +19,8 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--run_dir", type=str, required=True)
-parser.add_argument("--robot", type=str, default="mjlab_g1")
+parser.add_argument("--robot", type=str, default=None, help="default: from run args.json / checkpoint (fallback mjlab_g1)")
+parser.add_argument("--motion_dir", type=str, default=None)
 parser.add_argument("--bones_list", type=str, default=None)
 parser.add_argument("--bones_lib", type=str, default=None)
 parser.add_argument("--tag", type=str, required=True, help="results go to eval_<tag>.csv and ckpt_*_eval_<tag>.json")
@@ -44,14 +45,17 @@ from blinkmimic2.robot import get_robot
 
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
-robot = get_robot(args.robot)
-kin = Kinematics(robot, dev)
 _run_args = json.load(open(os.path.join(args.run_dir, "args.json"))) if os.path.exists(os.path.join(args.run_dir, "args.json")) else {}
 if not _run_args:  # a downloaded policy file alone: the flags it was trained with are stored inside it
     _run_args = torch.load(sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))[0], map_location="cpu", weights_only=False)["args"]
-motion = MotionLib.load(robot, kin, dev, _run_args.get("motion_dir"), args.bones_list or _run_args.get("bones_list"),
+robot = get_robot(args.robot or _run_args.get("robot", "mjlab_g1"))
+kin = Kinematics(robot, dev)
+motion_dir = args.motion_dir or _run_args.get("motion_dir")
+bones_list = args.bones_list or (None if motion_dir else _run_args.get("bones_list"))
+motion = MotionLib.load(robot, kin, dev, motion_dir, bones_list,
                          args.bones_lib or _run_args.get("bones_lib"), _run_args.get("motion_store", "full"))
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          contact_z=robot.foot_contact_z)
 C = len(motion.names)
 L = motion.clip_len.cpu()
 # with fewer than 1024 worlds the same checkpoint scores about 0.001 lower (256 / 512 worlds: 0.9478 / 0.9479
@@ -179,7 +183,8 @@ for s in range(0, len(todo), args.group):
     paths = todo[s : s + args.group]
     cks = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
     if env is None or env.N != W * len(paths):
-        env = TrackingSim(make_sim(robot), W * len(paths), robot, motion, mdp, dev, eval_mode=True)
+        env = TrackingSim(make_sim(robot), W * len(paths), robot, motion, mdp, dev, eval_mode=True,
+                          action_delay=_run_args.get("action_delay", 0))
     t0 = time.time()
     results, steps = evaluate_group(env, cks)
     for p, ck, res in zip(paths, cks, results):

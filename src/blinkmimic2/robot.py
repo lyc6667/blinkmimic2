@@ -51,6 +51,10 @@ class RobotSpec:
     """MuJoCo-Warp constraint / contact capacity per world."""
     solver: tuple[int, int, float, int] = (100, 50, 1e-6, 35)
     """Newton solver iterations, line-search iterations, tolerance and CCD iterations."""
+    foot_bodies: tuple[str, ...] = ("left_ankle_roll_link", "right_ankle_roll_link")
+    """Tracked body names of the feet, used by the contact reward (empty disables it)."""
+    foot_contact_z: float = 0.045
+    """Foot body origin height below which a foot counts as in contact (flat foot + ~1 cm)."""
 
     @property
     def num_joints(self) -> int:

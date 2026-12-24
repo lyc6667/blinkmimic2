@@ -15,7 +15,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--ckpt", required=True)
 parser.add_argument("--clips", nargs="+", required=True, help="BONES-SEED clip names")
 parser.add_argument("--out", required=True, help="output npz")
-parser.add_argument("--robot", default="mjlab_g1")
+parser.add_argument("--robot", default=None, help="default: from run args.json / checkpoint (fallback mjlab_g1)")
+parser.add_argument("--motion_dir", default=None, help="directory/file of clips (instead of --bones_lib)")
 parser.add_argument("--bones_lib", default=None, help="default: the run's (args.json next to the checkpoint)")
 parser.add_argument("--min_worlds", type=int, default=2048)
 args = parser.parse_args()
@@ -35,20 +36,27 @@ from blinkmimic2.rotations import mat_to_quat
 
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
-robot = get_robot(args.robot)
-kin = Kinematics(robot, dev)
 run_dir = os.path.dirname(os.path.abspath(args.ckpt))
 _run_args = json.load(open(os.path.join(run_dir, "args.json"))) if os.path.exists(os.path.join(run_dir, "args.json")) else {}
 if not _run_args:  # a downloaded policy file alone: the flags it was trained with are stored inside it
     _run_args = torch.load(args.ckpt, map_location="cpu", weights_only=False)["args"]
+robot = get_robot(args.robot or _run_args.get("robot", "mjlab_g1"))
+kin = Kinematics(robot, dev)
 clips = list(dict.fromkeys(args.clips))
-with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
-    fh.write("\n".join(clips) + "\n")
-    list_path = fh.name
-motion = MotionLib.load(robot, kin, dev, None, list_path, args.bones_lib or _run_args.get("bones_lib"), _run_args.get("motion_store", "full"))
-os.unlink(list_path)
+motion_dir = args.motion_dir or _run_args.get("motion_dir")
+if motion_dir and not args.bones_lib:
+    all_files = MotionLib._glob_files(motion_dir, robot.motion_glob)
+    by_name = {os.path.splitext(os.path.basename(f))[0]: f for f in all_files}
+    motion = MotionLib([by_name[n] for n in clips], kin, dev, robot.load_motion)
+else:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+        fh.write("\n".join(clips) + "\n")
+        list_path = fh.name
+    motion = MotionLib.load(robot, kin, dev, None, list_path, args.bones_lib or _run_args.get("bones_lib"), _run_args.get("motion_store", "full"))
+    os.unlink(list_path)
 assert motion.names == clips
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing,
+          contact_z=robot.foot_contact_z)
 C = len(clips)
 R = -(-args.min_worlds // C)
 N = C * R
@@ -64,7 +72,8 @@ pi.eval()
 networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
 K, Hh = a_["goal_frames"], a_["hist"]
 
-env = TrackingSim(make_sim(robot), N, robot, motion, mdp, dev, eval_mode=True)
+env = TrackingSim(make_sim(robot), N, robot, motion, mdp, dev, eval_mode=True,
+                  action_delay=a_.get("action_delay", 0))
 with torch.no_grad():
     env.done_eval[:] = False
     env.failed_eval[:] = False
@@ -101,7 +110,7 @@ np.savez_compressed(args.out, names=np.array(clips), **{k: torch.stack(v).numpy(
                     ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R[torch.arange(motion.num_frames, device=dev)].cpu().numpy(),
                     ref_q=motion.q[torch.arange(motion.num_frames, device=dev)].cpu().numpy(),
                     clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy(),
-                    rep_fail_f=ff, rep_norm=norm, ckpt=np.array(args.ckpt))  # fmt: skip
+                    rep_fail_f=ff, rep_norm=norm, ckpt=np.array(args.ckpt), robot=np.array(robot.name))  # fmt: skip
 print(f"{C} clips x {R} replicas = {N} worlds; wrote {args.out}")
 for c, n in enumerate(clips):
     L = int(motion.clip_len[c])
