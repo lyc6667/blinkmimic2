@@ -106,12 +106,17 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, bin_fix: bool = False,
-                 action_delay: int = 0):  # fmt: skip
+                 action_delay: int = 0, action_delay_range: tuple[int, int] | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
-        assert action_delay in (0, 1, 2), f"action_delay must be 0, 1, or 2 control steps, got {action_delay}"
+        assert action_delay in (0, 1, 2, 3), f"action_delay must be 0..3 control steps, got {action_delay}"
+        if action_delay_range is not None:
+            assert 0 <= action_delay_range[0] <= action_delay_range[1] <= 3, action_delay_range
         self.action_delay = action_delay
+        self.action_delay_range = action_delay_range
+        self.max_delay = action_delay_range[1] if action_delay_range is not None else action_delay
+        self.use_delay_queue = (action_delay_range is not None) or (action_delay >= 2)
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
@@ -149,12 +154,19 @@ class TrackingSim:
         self.push_enabled = robot.dr.push_interval_s is not None and self.randomize
         if self.push_enabled:
             self.push_timer.uniform_(*robot.dr.push_interval_s)
+            self._push_vel_half = torch.tensor(robot.dr.push_velocity, dtype=torch.float32, device=dev)
 
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.a_prev = torch.zeros(self.N, self.J, device=dev)
         self.a_prev2 = torch.zeros(self.N, self.J, device=dev)
+        self.a_prev3 = torch.zeros(self.N, self.J, device=dev)
+        if action_delay_range is not None and not eval_mode:
+            lo_d, hi_d = action_delay_range
+            self.env_delay = torch.randint(lo_d, hi_d + 1, (self.N,), dtype=torch.uint8, device=dev)
+        else:
+            self.env_delay = torch.full((self.N,), action_delay, dtype=torch.uint8, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
@@ -357,6 +369,7 @@ class TrackingSim:
                 first = first | ~self.aprev_gate
             self.a_prev[env_ids] = torch.where(first.unsqueeze(-1), 0.0, (q - self.default_q) / self.alpha)
         self.a_prev2[env_ids] = self.a_prev[env_ids]
+        self.a_prev3[env_ids] = self.a_prev[env_ids]
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
@@ -382,8 +395,8 @@ class TrackingSim:
         same values as reset() would give them for the same frames and random draws (random draws are made for all
         worlds, so the random stream differs from reset()). Only the configuration used here is supported: no pushes,
         no sensing state, no per-episode mjlab randomization terms, no actuator delays, no audit."""
-        assert not self.eval_mode and self.audit is None and not self.pipe.stateful and not self.push_enabled
-        assert not self.randomizer._terms and self.spec.dr.solref_geoms is None and self.spec.dr.com_mass_range is None
+        assert not self.eval_mode and self.audit is None and not self.pipe.stateful
+        assert not self.randomizer._terms and (self.spec.dr.solref_geoms is None or self.spec.dr.startup_dr) and self.spec.dr.com_mass_range is None
         N, dev, m, c = self.N, self.device, self.motion, self.spec.dr
         d = mask
         d1 = d.unsqueeze(-1)
@@ -453,6 +466,7 @@ class TrackingSim:
                 mid = mid & self.aprev_gate
             self.a_prev.copy_(torch.where(mid.unsqueeze(-1), (q - self.default_q) / self.alpha, self.a_prev))
         self.a_prev2.copy_(torch.where(d1, self.a_prev, self.a_prev2))
+        self.a_prev3.copy_(torch.where(d1, self.a_prev, self.a_prev3))
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
@@ -460,6 +474,10 @@ class TrackingSim:
         if self.det_nominal:
             sl = self.layout.slices["joint_offset"]
             self.xi[:, sl] = torch.where(self.det.unsqueeze(-1), 0.0, self.xi[:, sl])
+        if self.push_enabled:
+            lo_t, hi_t = c.push_interval_s
+            next_t = lo_t + torch.rand(N, device=dev) * (hi_t - lo_t)
+            self.push_timer.copy_(torch.where(d, next_t, self.push_timer))
         self.obs_fresh |= d
 
     def step_tail_masked(self, out: dict) -> dict:
@@ -524,17 +542,17 @@ class TrackingSim:
         return self._obs
 
     def _push(self, done: torch.Tensor) -> torch.Tensor:
-        """Root velocity kicks at random intervals (between steps, after s1 is recorded)."""
-        self.push_timer -= CONTROL_DT
+        """Root velocity kicks at random intervals (branchless & CUDA-graph safe, between steps after s1 is recorded)."""
+        self.push_timer.sub_(CONTROL_DT)
         due = (self.push_timer <= 0) & ~done
-        ids = due.nonzero(as_tuple=False).squeeze(-1)
-        if len(ids) > 0:
-            c = self.spec.dr
-            _, _, v, w, _, _ = self.state()
-            kick = torch.stack([torch.empty(len(ids), device=self.device).uniform_(-h, h) for h in c.push_velocity], -1)
-            vel = torch.cat((v[ids], w[ids]), -1) + kick
-            self.robot.write_root_link_velocity_to_sim(vel, env_ids=ids)
-            self.push_timer[ids] = torch.empty(len(ids), device=self.device).uniform_(*c.push_interval_s)
+        c = self.spec.dr
+        va = self.robot.indexing.free_joint_v_adr
+        qvel = self.sim.data.qvel
+        kick = (2.0 * torch.rand(self.N, 6, device=self.device) - 1.0) * self._push_vel_half
+        qvel[:, va] = torch.where(due.unsqueeze(-1), qvel[:, va] + kick, qvel[:, va])
+        lo_t, hi_t = c.push_interval_s
+        next_t = lo_t + torch.rand(self.N, device=self.device) * (hi_t - lo_t)
+        self.push_timer.copy_(torch.where(due, next_t, self.push_timer))
         return due
 
     # ------------------------------------------------------------------ step
@@ -558,8 +576,13 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         a_prev2 = self.a_prev2.clone()
+        a_prev3 = self.a_prev3.clone()
         ep_step = self.ep_step.clone()
-        a_exec = a if self.action_delay == 0 else (a_prev if self.action_delay == 1 else a_prev2)
+        if self.use_delay_queue:
+            d1 = self.env_delay.unsqueeze(-1)
+            a_exec = torch.where(d1 == 0, a, torch.where(d1 == 1, a_prev, torch.where(d1 == 2, a_prev2, a_prev3)))
+        else:
+            a_exec = a_prev if self.action_delay == 1 else a
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a_exec
         self.robot.set_joint_position_target(target)
         for _ in range(DECIMATION):
@@ -581,8 +604,11 @@ class TrackingSim:
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
         }  # fmt: skip
-        if self.action_delay >= 2:
+        if self.use_delay_queue:
+            out["a_exec"] = a_exec.clone()
             out["a_prev2"] = a_prev2
+            out["a_prev3"] = a_prev3
+            out["delay"] = self.env_delay
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:
@@ -592,6 +618,7 @@ class TrackingSim:
         self.ep_ret += r
         self.f = f1
         self.ep_step = ep_step + 1
+        self.a_prev3 = a_prev2
         self.a_prev2 = a_prev
         self.a_prev = a.clone()
         return out

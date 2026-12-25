@@ -8,7 +8,7 @@ from .mdp import state_dim
 
 
 def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
-           danger: bool = False, store_prev2: bool = False) -> dict:
+           danger: bool = False, store_delay_queue: bool = False) -> dict:
     out = {
         "s": (state_dim(num_j), torch.float32),
         "s1": (state_dim(num_j), torch.float32),
@@ -21,8 +21,11 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
         "done": ((), torch.bool),
         "cut": ((), torch.bool),
     }
-    if store_prev2:
+    if store_delay_queue:
+        out["a_exec"] = (num_j, torch.float32)
         out["a_prev2"] = (num_j, torch.float32)
+        out["a_prev3"] = (num_j, torch.float32)
+        out["delay"] = ((), torch.uint8)
     if obs_dim is not None:  # stateful sensing: the observation as seen and the sensing state after it
         out["o"] = (obs_dim, torch.float32)
         out["obs_state"] = (obs_state_dim, torch.float32)
@@ -33,9 +36,9 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None, danger: bool = False, store_prev2: bool = False):  # fmt: skip
+                 obs_state_dim: int | None = None, danger: bool = False, store_delay_queue: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, danger, store_prev2)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, danger, store_delay_queue)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -97,7 +100,8 @@ class ReplayBuffer:
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
-        keys = ("s", "s1", "a", "a_prev", "xi", "cut", "f") + (("a_prev2",) if "a_prev2" in self.data else ())
+        extra = ("a_exec", "a_prev2", "a_prev3", "delay") if "a_exec" in self.data else ()
+        keys = ("s", "s1", "a", "a_prev", "xi", "cut", "f") + extra
         out = {key: self.data[key][rows, e] for key in keys}
         # transition j is valid if the state stayed continuous (no episode end, no push) after 0..j-1
         d = out["cut"].float()
@@ -161,8 +165,8 @@ class ReplayBuffer:
         hrows = self._row(age.unsqueeze(-1) - back)
         henv = env.unsqueeze(-1).expand_as(hrows)
         stateful = "o" in self.data
-        prev2 = ("a_prev2",) if "a_prev2" in self.data else ()
-        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f") + prev2 + (("obs_state",) if stateful else ())}
+        dq = ("a_prev2", "a_prev3", "delay") if "a_exec" in self.data else ()
+        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f") + dq + (("obs_state",) if stateful else ())}
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f") + (("o",) if stateful else ())}
         return start, hist_d
 

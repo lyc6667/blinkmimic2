@@ -31,12 +31,32 @@ parser.add_argument("--bones_list", type=str, default=os.path.join(D, "keep.txt"
 parser.add_argument("--motion_store", type=str, default="fp32", choices=["full", "fp32", "fp16"],
                     help="full: every per-frame quantity precomputed; fp32 / fp16: root pose and joints only, the rest computed when indexed")
 parser.add_argument("--robot", type=str, default="mjlab_g1", help="robot package under blinkmimic2/ (mjlab_g1: the G1 as mjlab ships it)")
-parser.add_argument("--action_delay", type=int, default=0, choices=[0, 1, 2],
-                    help="motor command delay in control steps (0: none, 1: 20 ms via a_prev, 2: 40 ms via a_prev2)")
+parser.add_argument("--action_delay", type=int, default=2, choices=[0, 1, 2, 3],
+                    help="fixed motor command delay in control steps (0..3, i.e. 0..60 ms; also eval nominal delay)")
+parser.add_argument("--action_delay_range", type=str, default="1,2",
+                    help="per-env random motor delay range 'lo,hi' in steps (default '1,2' for 20..40 ms; '' to disable)")
 parser.add_argument("--pd_dr", type=str, default=None,
                     help="optional per-env startup PD gain scale range 'lo,hi' (applied to both kp and kd, e.g. '0.8,1.2')")
 parser.add_argument("--armature_dr", type=str, default=None,
                     help="optional per-env startup rotor armature scale range 'lo,hi' (e.g. '0.8,1.2')")
+parser.add_argument("--mass_dr", type=str, default=None,
+                    help="optional per-env startup torso/limb mass & inertia scale range 'lo,hi' (e.g. '0.9,1.1')")
+parser.add_argument("--fricloss_dr", type=str, default=None,
+                    help="optional per-env startup joint frictionloss scale range 'lo,hi' (e.g. '0.5,1.5')")
+parser.add_argument("--solref_dr", type=str, default=None,
+                    help="optional per-env startup contact solref 'tc_lo,tc_hi,dr_lo,dr_hi' (e.g. '0.008,0.035,0.8,1.3')")
+parser.add_argument("--imu_tilt_deg", type=float, default=0.0,
+                    help="optional stateless per-env IMU mounting roll/pitch bias half-range in degrees (e.g. 3.0)")
+parser.add_argument("--reset_rot", type=str, default=None,
+                    help="optional reset orientation half-range 'rx,ry,rz' in rad (e.g. '0.14,0.14,0.25')")
+parser.add_argument("--joint_offset_dr", type=float, default=None,
+                    help="optional per-episode encoder zero-offset half-range in rad (e.g. 0.02)")
+parser.add_argument("--push_dr", type=str, default=None,
+                    help="optional random root velocity kicks 't_lo,t_hi,vx,vy,vz,wx,wy,wz' (e.g. '1.5,3.0,0.25,0.25,0.08,0.25,0.25,0.30')")
+parser.add_argument("--regen_penalty", type=float, default=0.0,
+                    help="soft-threshold regenerative power penalty weight in imagination (0 = off)")
+parser.add_argument("--tau_margin_penalty", type=float, default=0.0,
+                    help="soft-threshold >80%% peak-torque margin penalty weight in imagination (0 = off)")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- learner (SuperMimic with the BlinkMimic changes) ----
 parser.add_argument("--num_envs", type=int, default=4096)
@@ -148,7 +168,7 @@ os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
 robot = get_robot(args.robot)
-if args.pd_dr or args.armature_dr:
+if any((args.pd_dr, args.armature_dr, args.mass_dr, args.fricloss_dr, args.solref_dr, args.imu_tilt_deg > 0, args.reset_rot, args.joint_offset_dr is not None, args.push_dr)):
     from dataclasses import replace as _dc_replace
     _dr_kw = {"startup_dr": True}
     if args.pd_dr:
@@ -157,8 +177,31 @@ if args.pd_dr or args.armature_dr:
     if args.armature_dr:
         _lo, _hi = (float(x) for x in args.armature_dr.split(","))
         _dr_kw["armature_range"] = (_lo, _hi)
+    if args.mass_dr:
+        _lo, _hi = (float(x) for x in args.mass_dr.split(","))
+        _dr_kw["body_mass_scale"] = (_lo, _hi)
+    if args.fricloss_dr:
+        _lo, _hi = (float(x) for x in args.fricloss_dr.split(","))
+        _dr_kw["fricloss_range"] = (_lo, _hi)
+    if args.solref_dr:
+        _tc0, _tc1, _dr0, _dr1 = (float(x) for x in args.solref_dr.split(","))
+        _dr_kw["solref_geoms"] = ".*"
+        _dr_kw["solref_timeconst"] = (_tc0, _tc1)
+        _dr_kw["solref_dampratio"] = (_dr0, _dr1)
+    if args.imu_tilt_deg > 0:
+        _dr_kw["imu_tilt_rad"] = math.radians(args.imu_tilt_deg)
+    if args.reset_rot:
+        _dr_kw["reset_rot"] = tuple(float(x) for x in args.reset_rot.split(","))
+    if args.joint_offset_dr is not None:
+        _dr_kw["joint_offset"] = {".*": args.joint_offset_dr}
+    if args.push_dr:
+        _pv = [float(x) for x in args.push_dr.split(",")]
+        assert len(_pv) == 8, f"--push_dr expects 8 floats (t_lo,t_hi,vx,vy,vz,wx,wy,wz), got {len(_pv)}"
+        _dr_kw["push_interval_s"] = (_pv[0], _pv[1])
+        _dr_kw["push_velocity"] = tuple(_pv[2:])
     robot = _dc_replace(robot, dr=_dc_replace(robot.dr, **_dr_kw))
-DELAY2 = args.action_delay == 2
+DELAY_RANGE = tuple(int(x) for x in args.action_delay_range.split(",")) if args.action_delay_range else None
+DELAY_Q = (DELAY_RANGE is not None) or (args.action_delay >= 2)
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 bones_list = None if args.motion_dir else (args.bones_list or None)
@@ -167,7 +210,7 @@ print(f"motion library: {motion.merge_tail_bins()} clip-end bins merged, {motion
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
-          contact_z=robot.foot_contact_z)
+          contact_z=robot.foot_contact_z, imu_tilt_slice=layout.slices.get("imu_tilt_static"))
 pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
@@ -177,7 +220,7 @@ widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = True
 rotations.ELEMENTWISE = True
 
-wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or args.action_delay == 1, hidden=widths(args.wm_hidden),
+wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or (not DELAY_Q and args.action_delay == 1), hidden=widths(args.wm_hidden),
                 contact_modes=False, structured=True, dt=CONTROL_DT).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
@@ -299,13 +342,15 @@ def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
     return S1, a, o_hist, f1, motion.goal(f1, K)
 
 
-def _imag_step_d2(S, o_hist, a_prev, a_prev2, f, xi, xi_n, g):
+def _imag_step_dq(S, o_hist, a_prev, a_prev2, a_prev3, delay, f, xi, xi_n, g):
     a = pi(o_hist, g)
-    S1 = wm.step(S, a_prev2, a_prev, xi_n)
+    d1 = delay.unsqueeze(-1)
+    a_exec = torch.where(d1 == 0, a, torch.where(d1 == 1, a_prev, torch.where(d1 == 2, a_prev2, a_prev3)))
+    S1 = wm.step(S, a_exec, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, a_prev, o_hist, f1, motion.goal(f1, K)
+    return S1, a, a_prev, a_prev2, o_hist, f1, motion.goal(f1, K)
 
 
 def _imag_step_z(S, o_hist, a_prev, f, xi, xi_n, g, z, g1):
@@ -331,7 +376,10 @@ def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
 
 
 def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f, scale=1.0)
+    return (
+        mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, w_regen=args.regen_penalty, w_tau_margin=args.tau_margin_penalty),
+        mdp.soft_termination(S, f, scale=1.0),
+    )
 
 
 def _gae_targets(V, rews, dones):
@@ -359,7 +407,7 @@ def _critic_input(S, f, xi_n, g):
 wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
-imag_step_d2 = torch.compile(_imag_step_d2)
+imag_step_dq = torch.compile(_imag_step_dq)
 imag_step_z = torch.compile(_imag_step_z)
 imag_step_sensed = torch.compile(_imag_step_sensed)
 reward_term = torch.compile(_reward_term)
@@ -393,8 +441,9 @@ def _mirror_windows(w: dict, n: int) -> dict:
     out = dict(w)
     ms = lambda x: flatten_state(mirror.state(unflatten_state(x)))  # noqa: E731
     pairs = [("s", ms), ("s1", ms), ("a", mirror.joints), ("a_prev", mirror.joints), ("xi", mirror.xi)]
-    if "a_prev2" in w:
-        pairs.append(("a_prev2", mirror.joints))
+    for k in ("a_exec", "a_prev2", "a_prev3"):
+        if k in w:
+            pairs.append((k, mirror.joints))
     for k, fn in pairs:
         out[k] = torch.cat((fn(w[k][:n]), w[k][n:]))
     return out
@@ -405,7 +454,7 @@ def wm_update():
     wt = None
     if mirror is not None:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat, logits = wm_rollout(w["s"], w["a_prev2"] if DELAY2 else w["a"], w["a_prev"], w["xi"])
+    S_hat, logits = wm_rollout(w["s"], w["a_exec"] if DELAY_Q else w["a"], w["a_prev"], w["xi"])
     loss, e_last = wm_err(S_hat, logits, w["s1"], w["mask"], wt)
     opt_wm.zero_grad(set_to_none=True)
     loss.backward()
@@ -506,7 +555,9 @@ def policy_update():
     s, h = sample_valid_starts(args.pi_batch)
     S = unflatten_state(s["s"])
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
-    a_prev2 = s["a_prev2"] if DELAY2 else None
+    a_prev2 = s["a_prev2"] if DELAY_Q else None
+    a_prev3 = s["a_prev3"] if DELAY_Q else None
+    delay_b = s["delay"] if DELAY_Q else None
     xi_n = normalize_xi(xi)
     if pipe.stateful:  # the observations the policy actually saw, and the sensing state after the last one
         o_hist, st = h["o"], pipe.unpack(s["obs_state"])
@@ -531,8 +582,8 @@ def policy_update():
         BGE = False
     for t in range(HZ):
         Aps.append(a_prev)
-        if DELAY2:
-            S, a_prev, a_prev2, o_hist, f, g = imag_step_d2(S, o_hist, a_prev, a_prev2, f, xi, xi_n, g)
+        if DELAY_Q:
+            S, a_prev, a_prev2, a_prev3, o_hist, f, g = imag_step_dq(S, o_hist, a_prev, a_prev2, a_prev3, delay_b, f, xi, xi_n, g)
         elif pipe.stateful:
             S, a_prev, o_hist, f, g, st = imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st)
         elif BGE:
@@ -625,10 +676,20 @@ def policy_update():
 
 # ------------------------------------------------------------------------------------------------
 sim_cfg = make_sim(robot)
+env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
+                  bin_fix=True, action_delay=args.action_delay, action_delay_range=DELAY_RANGE)
+# Populate nominal actuator parameters on MDP for analytical regen/torque-margin penalties before compiling
+_kp = torch.zeros(J, device=dev)
+_kd = torch.zeros(J, device=dev)
+_lim = torch.zeros(J, device=dev)
+for _act in env.robot.actuators:
+    _kp[_act.target_ids] = _act.default_stiffness[0]
+    _kd[_act.target_ids] = _act.default_damping[0]
+    _fl = getattr(_act, "force_limit", getattr(_act, "effort_limit", None))
+    _lim[_act.target_ids] = _fl[0] if _fl.ndim > 1 else _fl
+mdp.kp, mdp.kd, mdp.effort_limit, mdp.alpha = _kp, _kd, _lim, env.alpha
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
-env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  bin_fix=True, action_delay=args.action_delay)
 env.aprev_ref = args.reset_aprev_ref
 if PHASE:
     env.aprev_gate = torch.ones((), dtype=torch.bool, device=dev)
@@ -811,6 +872,8 @@ if N_EX:
                 S = tuple(x.clone() for x in motion.ref_state(f))
                 a_prev = torch.zeros(n, J, device=dev)
                 a_prev2 = torch.zeros(n, J, device=dev)
+                a_prev3 = torch.zeros(n, J, device=dev)
+                _nom_d = int(round(sum(DELAY_RANGE) / 2)) if DELAY_RANGE is not None else args.action_delay
                 xi, xin = EX_XI1.expand(n, -1), EX_XIN1.expand(n, -1)
                 hist = mdp.obs(S, a_prev, xi, f).unsqueeze(1).repeat(1, Hh, 1)
                 dmax = torch.zeros(n, device=dev)
@@ -819,7 +882,8 @@ if N_EX:
                 pk = f.clone()
                 for t in range(args.exam_pre_steps):
                     a = pol(hist, motion.goal(f, K))
-                    S = wm.step(S, a_prev2 if DELAY2 else a, a_prev, xin)
+                    a_ex = (a if _nom_d == 0 else (a_prev if _nom_d == 1 else (a_prev2 if _nom_d == 2 else a_prev3))) if DELAY_Q else a
+                    S = wm.step(S, a_ex, a_prev, xin)
                     f1 = torch.minimum(f + 1, end)
                     d = mdp.danger(S, f1)
                     pk = torch.where(alive & (d > dmax), f1, pk)
@@ -830,6 +894,7 @@ if N_EX:
                         break
                     f = torch.minimum(f1, end - 1)
                     hist = torch.cat((hist[:, 1:], mdp.obs(S, a, xi, f).unsqueeze(1)), 1)
+                    a_prev3 = a_prev2
                     a_prev2 = a_prev
                     a_prev = a
                 EX_PD[c] = dmax
@@ -851,7 +916,7 @@ if N_EX:
              f"{50} its, share {0.0})" if False else ""), flush=True)  # fmt: skip
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
                       mdp.obs_dim if pipe.stateful else None, pipe.state_dim if pipe.stateful else None,
-                      danger=False, store_prev2=DELAY2)  # fmt: skip
+                      danger=False, store_delay_queue=DELAY_Q)  # fmt: skip
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 if args.start_prac_frac >= 0:
     assert 0 < N_EX < args.num_envs, "--start_prac_frac needs --exam_frac in (0, 1)"
@@ -958,14 +1023,15 @@ def _collect_core():
         exam_record(out)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-    wm_in, wm_out, wm_inc = (wm_norm_data_c)(S0, S1, out["a_prev2"] if DELAY2 else out["a"], out["a_prev"], out["xi"])
+    wm_in, wm_out, wm_inc = (wm_norm_data_c)(S0, S1, out["a_exec"] if DELAY_Q else out["a"], out["a_prev"], out["xi"])
     wm.in_norm.update(wm_in)
     wm.out_norm.update(wm_out)
     wm.inc_norm.update(wm_inc)
     oh.copy_(oh_new)
     # the simulator wrapper rebinds these per step: copy them back into the static tensors the graph reads
-    CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev), CG["a_prev2"].copy_(env.a_prev2)
-    env.f, env.ep_step, env.a_prev, env.a_prev2 = CG["f"], CG["ep_step"], CG["a_prev"], CG["a_prev2"]
+    CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
+    CG["a_prev2"].copy_(env.a_prev2), CG["a_prev3"].copy_(env.a_prev3)
+    env.f, env.ep_step, env.a_prev, env.a_prev2, env.a_prev3 = CG["f"], CG["ep_step"], CG["a_prev"], CG["a_prev2"], CG["a_prev3"]
     core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
     out = env.step_tail_masked(out)
     n = out["n_done"]
@@ -984,8 +1050,8 @@ def collect_graphed_step():
     global obs_hist
     if CG["calls"] == 0:
         CG.update(obs_hist=obs_hist.clone(), f=env.f.clone(), ep_step=env.ep_step.clone(),
-                  a_prev=env.a_prev.clone(), a_prev2=env.a_prev2.clone())
-        env.f, env.ep_step, env.a_prev, env.a_prev2 = CG["f"], CG["ep_step"], CG["a_prev"], CG["a_prev2"]
+                  a_prev=env.a_prev.clone(), a_prev2=env.a_prev2.clone(), a_prev3=env.a_prev3.clone())
+        env.f, env.ep_step, env.a_prev, env.a_prev2, env.a_prev3 = CG["f"], CG["ep_step"], CG["a_prev"], CG["a_prev2"], CG["a_prev3"]
     CG["calls"] += 1
     if CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
         out = _collect_core()
@@ -1032,7 +1098,7 @@ def collect(n_steps: int, stats: dict):
     return
 
 env.use_static_focus()
-assert not env.push_enabled and not pipe.stateful, "captured collection: no pushes, no sensing state"
+assert not pipe.stateful, "captured collection: no sensing state"
 buffer.use_device_ptr(device_size=True)
 # captured sampling reads the buffer size on the device, so the graphs are captured at once
 full = (lambda: True)
@@ -1046,8 +1112,14 @@ if WS:
     _fl = flatten_state(tuple(x.clone() for x in motion.ref_state(_f0)))
     _xi = EX_XI1.expand(_V, -1).clone()
     WST["s"] = {"s": _fl.clone(), "a_prev": torch.zeros(_V, J, device=dev), "xi": _xi, "f": _f0.clone()}
-    if DELAY2:
+    if DELAY_Q:
         WST["s"]["a_prev2"] = torch.zeros(_V, J, device=dev)
+        WST["s"]["a_prev3"] = torch.zeros(_V, J, device=dev)
+        if DELAY_RANGE is not None:
+            _lo_d, _hi_d = DELAY_RANGE
+            WST["s"]["delay"] = (_lo_d + (torch.arange(_V, device=dev) % (_hi_d - _lo_d + 1))).to(torch.uint8)
+        else:
+            WST["s"]["delay"] = torch.full((_V,), args.action_delay, dtype=torch.uint8, device=dev)
     WST["h"] = {"s": _fl.unsqueeze(1).repeat(1, Hh, 1), "a_prev": torch.zeros(_V, Hh, J, device=dev),
                 "xi": _xi.unsqueeze(1).repeat(1, Hh, 1), "f": _f0.unsqueeze(1).repeat(1, Hh)}  # fmt: skip
     WST["o"] = torch.zeros(_V, Hh, mdp.obs_dim, device=dev)
@@ -1076,7 +1148,12 @@ if WS:
         for _ in range(args.wstream_steps):
             S, f, end = unflatten_state(st["s"]), st["f"], motion.clip_end[motion.clip_id[st["f"]]]
             a = pi_avg.module(WST["o"], motion.goal(f, K)).float()
-            S1 = wm.step(S, st["a_prev2"] if DELAY2 else a, st["a_prev"], WST["xin"])
+            if DELAY_Q:
+                _wd = st["delay"].unsqueeze(-1)
+                _wa = torch.where(_wd == 0, a, torch.where(_wd == 1, st["a_prev"], torch.where(_wd == 2, st["a_prev2"], st["a_prev3"])))
+            else:
+                _wa = a
+            S1 = wm.step(S, _wa, st["a_prev"], WST["xin"])
             f1 = torch.minimum(f + 1, end)
             fail = mdp.danger(S1, f1) >= 1
             done = fail | (f1 >= end)
@@ -1084,7 +1161,8 @@ if WS:
             S2 = tuple(torch.where(done.view(-1, *([1] * (x.dim() - 1))), xn, x) for xn, x in zip(S_new, S1))
             f2 = torch.where(done, f_new, f1)
             a2 = torch.where(done.unsqueeze(-1), 0.0, a)
-            if DELAY2:
+            if DELAY_Q:
+                st["a_prev3"].copy_(torch.where(done.unsqueeze(-1), 0.0, st["a_prev2"]))
                 st["a_prev2"].copy_(torch.where(done.unsqueeze(-1), 0.0, st["a_prev"]))
             fl = flatten_state(S2)
             o2 = torch.where(done.unsqueeze(-1), o_new, mdp.obs(S2, a2, st["xi"], f2))
@@ -1111,8 +1189,8 @@ if WS:
             f, S, o = ws_draw()
             fl = flatten_state(S)
             WST["s"]["s"].copy_(fl), WST["s"]["a_prev"].zero_(), WST["s"]["f"].copy_(f)
-            if DELAY2:
-                WST["s"]["a_prev2"].zero_()
+            if DELAY_Q:
+                WST["s"]["a_prev2"].zero_(), WST["s"]["a_prev3"].zero_()
             WST["o"].copy_(o.unsqueeze(1).expand_as(WST["o"]))
             WST["h"]["s"].copy_(fl.unsqueeze(1).expand_as(WST["h"]["s"]))
             WST["h"]["a_prev"].zero_(), WST["h"]["f"].copy_(f.unsqueeze(1).expand_as(WST["h"]["f"]))

@@ -81,7 +81,6 @@ def _write_deploy_yaml(out_path: Path, robot, a_: dict) -> None:
         "  parallel_ankle_clip: true",
         "  passive_dynamics: true",
         f"  action_delay_steps: {delay_steps}",
-        "  friction: 1.0",
         "  self_collision: true",
         "",
         "parallel_ankle:",

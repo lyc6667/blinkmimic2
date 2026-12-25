@@ -51,7 +51,13 @@ class DomainRandCfg:
     damping_range: tuple[float, float] | None = None
     """Per-joint scale of the rotor armature / passive joint damping, per episode (or once per env if startup_dr)."""
     startup_dr: bool = False
-    """If True, sample pd_gain_scale and armature_range once per env at startup (CUDA-graph / reset_masked compatible)."""
+    """If True, sample startup DR terms once per env at startup (CUDA-graph / reset_masked compatible)."""
+    body_mass_scale: tuple[float, float] | None = None
+    """Startup per-env symmetric (torso, limb) mass & inertia scale range."""
+    fricloss_range: tuple[float, float] | None = None
+    """Startup per-env per-joint static frictionloss scale range."""
+    imu_tilt_rad: float = 0.0
+    """Stateless per-env IMU mounting roll/pitch bias half-range (rad), applied in MDP.obs()."""
     push_interval_s: tuple[float, float] | None = None
     push_velocity: tuple[float, ...] = (0.0,) * 6
     """Root velocity kick (x, y, z, roll, pitch, yaw half-ranges) every push_interval_s."""
@@ -114,6 +120,14 @@ class XiLayout:
             add("armature", [sum(c.armature_range) / 2] * J, [(c.armature_range[1] - c.armature_range[0]) / 2] * J)
         if c.damping_range is not None:
             add("damping", [sum(c.damping_range) / 2] * J, [(c.damping_range[1] - c.damping_range[0]) / 2] * J)
+        if c.body_mass_scale is not None:
+            lo, hi = c.body_mass_scale
+            add("body_mass", [(lo + hi) / 2] * 2, [max((hi - lo) / 2, 1e-6)] * 2)
+        if c.fricloss_range is not None:
+            lo, hi = c.fricloss_range
+            add("fricloss", [(lo + hi) / 2] * J, [max((hi - lo) / 2, 1e-6)] * J)
+        if c.imu_tilt_rad > 0:
+            add("imu_tilt_static", [0.0, 0.0], [c.imu_tilt_rad, c.imu_tilt_rad])
         if s.imu is not None:
             add("imu_tilt", [0.0, 0.0], [max(s.imu.tilt, 1e-6)] * 2)
             add("gyro_bias", [0.0] * 3, [max(s.imu.gyro_bias, 1e-6)] * 3)
@@ -181,8 +195,13 @@ class DomainRandomizer:
             fields.add("body_ipos")
         if c.solref_geoms is not None:
             fields.add("geom_solref")
-        if c.startup_dr and not eval_mode and c.armature_range is not None:
-            fields.update(dr.joint_armature.model_fields)
+        if c.startup_dr and not eval_mode:
+            if c.armature_range is not None:
+                fields.update(dr.joint_armature.model_fields)
+            if c.body_mass_scale is not None:
+                fields.update(("body_mass", "body_inertia", "body_invweight0", "dof_invweight0", "actuator_acc0"))
+            if c.fricloss_range is not None:
+                fields.add("dof_frictionloss")
         for func, cfg, _ in self._terms:
             cfg.resolve(env.scene)
             fields.update(func.model_fields)
@@ -203,10 +222,13 @@ class DomainRandomizer:
             sim.model.body_ipos[:, self.com_body_id] = default_com + com
         if "com_mass" in self.layout.slices:
             xi[:, self.layout.slices["com_mass"]] = 1.0
-        for name in ("link_mass", "kp", "kd", "armature", "damping"):
+        for name in ("link_mass", "kp", "kd", "armature", "damping", "body_mass", "fricloss"):
             if name in self.layout.slices:
                 xi[:, self.layout.slices[name]] = 1.0
+        if "imu_tilt_static" in self.layout.slices:
+            xi[:, self.layout.slices["imu_tilt_static"]] = 0.0
         if c.startup_dr and not self.eval_mode:
+            need_recompute = False
             if c.pd_gain_scale:
                 kp = torch.ones(N, self.J, device=dev)
                 kd = torch.ones(N, self.J, device=dev)
@@ -225,9 +247,37 @@ class DomainRandomizer:
                 arm_s = torch.empty(N, self.J, device=dev).uniform_(*c.armature_range)
                 default_arm = sim.get_default_field("dof_armature")[self.dof_ids]
                 sim.model.dof_armature[:, self.dof_ids] = default_arm.unsqueeze(0) * arm_s
-                sim.recompute_constants(RecomputeLevel.set_const)
                 xi[:, self.layout.slices["armature"]] = arm_s
-        if "solref" in self.layout.slices:
+                need_recompute = True
+            if c.body_mass_scale is not None:
+                torso_s = torch.empty(N, 1, device=dev).uniform_(*c.body_mass_scale)
+                limb_s = torch.empty(N, 1, device=dev).uniform_(*c.body_mass_scale)
+                nb = sim.mj_model.nbody
+                b_scale = limb_s.expand(N, nb).clone()
+                b_scale[:, 0] = 1.0
+                b_scale[:, self.com_body_id] = torso_s.squeeze(-1)
+                def_m = sim.get_default_field("body_mass")
+                def_i = sim.get_default_field("body_inertia")
+                sim.model.body_mass[:, :] = def_m.unsqueeze(0) * b_scale
+                sim.model.body_inertia[:, :, :] = def_i.unsqueeze(0) * b_scale.unsqueeze(-1)
+                xi[:, self.layout.slices["body_mass"]] = torch.cat((torso_s, limb_s), -1)
+                need_recompute = True
+            if c.fricloss_range is not None:
+                fl_s = torch.empty(N, self.J, device=dev).uniform_(*c.fricloss_range)
+                def_fl = sim.get_default_field("dof_frictionloss")[self.dof_ids]
+                sim.model.dof_frictionloss[:, self.dof_ids] = def_fl.unsqueeze(0) * fl_s
+                xi[:, self.layout.slices["fricloss"]] = fl_s
+            if c.solref_geoms is not None:
+                tc = torch.empty(N, 1, device=dev).uniform_(*c.solref_timeconst)
+                dr_ = torch.empty(N, 1, device=dev).uniform_(*c.solref_dampratio)
+                sim.model.geom_solref[:, self.solref_geoms, 0] = tc
+                sim.model.geom_solref[:, self.solref_geoms, 1] = dr_
+                xi[:, self.layout.slices["solref"]] = torch.cat((tc, dr_), -1)
+            if c.imu_tilt_rad > 0:
+                xi[:, self.layout.slices["imu_tilt_static"]] = torch.empty(N, 2, device=dev).uniform_(-c.imu_tilt_rad, c.imu_tilt_rad)
+            if need_recompute:
+                sim.recompute_constants(RecomputeLevel.set_const)
+        if "solref" in self.layout.slices and not (c.startup_dr and not self.eval_mode):
             xi[:, self.layout.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
         if "qd_tau_scale" in self.layout.slices:
             xi[:, self.layout.slices["qd_tau_scale"]] = 1.0
@@ -247,7 +297,7 @@ class DomainRandomizer:
         c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
         n, dev = len(env_ids), env.device
         xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
-        if c.solref_geoms is not None:
+        if c.solref_geoms is not None and not c.startup_dr:
             tc = torch.empty(n, 1, device=dev).uniform_(*c.solref_timeconst)
             dr_ = torch.empty(n, 1, device=dev).uniform_(*c.solref_dampratio)
             sim.model.geom_solref[env_ids[:, None], self.solref_geoms, 0] = tc

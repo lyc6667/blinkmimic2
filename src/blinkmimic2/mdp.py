@@ -12,7 +12,7 @@ import torch
 
 from .kinematics import Kinematics
 from .motion import CONTROL_DT, MotionLib
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_exp, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
 
@@ -86,10 +86,12 @@ def inv_dim(J: int) -> int:
 class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
                  sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(),
-                 contact_z: float = CONTACT_Z):  # fmt: skip
+                 contact_z: float = CONTACT_Z, imu_tilt_slice: slice | None = None):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.contact_z = contact_z
+        self.imu_tilt_slice = imu_tilt_slice
         self.default_q = default_q
+        self.kp = self.kd = self.effort_limit = self.alpha = None
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
@@ -106,9 +108,21 @@ class MDP:
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
         """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
         p, R, v, w, q, qd = S
-        Rt = R.transpose(-1, -2)
+        if self.imu_tilt_slice is not None:
+            i0 = self.imu_tilt_slice.start
+            rx, ry = xi[..., i0], xi[..., i0 + 1]
+            cx, sx = torch.cos(rx), torch.sin(rx)
+            cy, sy = torch.cos(ry), torch.sin(ry)
+            z0 = torch.zeros_like(rx)
+            r0 = torch.stack((cy, sy * sx, sy * cx), -1)
+            r1 = torch.stack((z0, cx, -sx), -1)
+            r2 = torch.stack((-sy, cy * sx, cy * cx), -1)
+            R_obs = mm3(R, torch.stack((r0, r1, r2), -2))
+        else:
+            R_obs = R
+        Rt = R_obs.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
-        g_b = -R[..., 2, :]  # R^T (0,0,-1)
+        g_b = -R_obs[..., 2, :]  # R_obs^T (0,0,-1)
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
         return torch.cat((q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel), -1)
 
@@ -116,7 +130,8 @@ class MDP:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0,
+               w_regen: float = 0.0, w_tau_margin: float = 0.0):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds a contact term: a smooth foot-contact indicator (ankle-roll
@@ -157,6 +172,18 @@ class MDP:
             slip = (bv[..., self.feet, :2] ** 2).sum(-1)
             r_contact = (1 - (c_sim - c_ref) ** 2) + c_ref * torch.exp(-slip / 0.3**2)
             r = r + w_contact * r_contact.mean(-1) * CONTROL_DT
+        if (w_regen > 0 or w_tau_margin > 0) and self.kp is not None:
+            q_des = self.default_q + self.alpha * a
+            tau_raw = self.kp * (q_des - q) - self.kd * qd
+            if w_tau_margin > 0:
+                exc_tau = torch.relu(tau_raw.abs() / self.effort_limit - 0.80)
+                r = r - w_tau_margin * (exc_tau ** 2).sum(-1) * CONTROL_DT
+            if w_regen > 0:
+                tau_c = torch.clamp(tau_raw, -self.effort_limit, self.effort_limit)
+                regen_j = torch.relu(-tau_c * qd)
+                regen_tot = regen_j.sum(-1)
+                pen_reg = ((torch.relu(regen_tot - 350.0) / 500.0) ** 2) + ((torch.relu(regen_j - 180.0) / 300.0) ** 2).sum(-1)
+                r = r - w_regen * pen_reg * CONTROL_DT
         if terms:
             return r, {
                 "track": r_track * CONTROL_DT,
